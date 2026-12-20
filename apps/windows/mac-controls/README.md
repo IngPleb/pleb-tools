@@ -9,6 +9,7 @@ runtime dependency.
 
 | Physical keys | Windows output | Result |
 | --- | --- | --- |
+| Left Win + Left Shift + Č (number-row 4) | Right Win + Left Shift + S | Open Windows screen capture in either modifier layout |
 | Left Win + Left / Right | Home / End | Start or end of the current line |
 | Left Win + Up / Down | Ctrl + Home / End | Start or end of the document |
 | Left Win + Backspace | Shift + Home, Backspace | Delete to the start of the line |
@@ -86,10 +87,10 @@ The first command is read-only. It identifies the active PowerToys profile and
 reports exactly how many entries will move. `-Apply` then:
 
 1. publishes the app to `%LOCALAPPDATA%\PlebTools\MacControls`;
-2. backs up the exact active PowerToys profile;
+2. backs up the active PowerToys profile if mappings need to move;
 3. removes only the recognized overlapping mappings;
 4. records the removed JSON entries and hashes in an install receipt;
-5. adds a current-user startup entry and starts PowerToys with the migrated profile;
+5. adds a current-user startup entry and restarts PowerToys if setup stopped it;
 6. starts Mac Controls and waits for an explicit healthy tray/hook signal.
 
 Installation is transactional. A failed first install restores the exact
@@ -97,11 +98,15 @@ PowerToys backup and removes the partial startup entry. A failed upgrade also
 restores the previous installed binaries and receipt. Repeated installs merge
 rather than overwrite the original restoration data.
 
-Right-click the tray icon to suspend the keyboard hook, view the shortcut
-reference, or exit. Suspending or exiting also releases any synthetic Ctrl key
-that the app owns, preventing a stuck modifier. Every synthetic Alt down
-event is paired with a synthetic up event. Startup clears stale owned modifiers
-left behind by an earlier interrupted run without imposing a hold timeout.
+## Recover from a stuck shortcut
+
+Release the keys and tap Escape twice within 600 ms, or right-click the
+Command tray icon and choose **Reset modifiers**. Escape still reaches the
+foreground app. The tray menu also lets you suspend remapping or exit.
+
+Mac Controls tracks the Ctrl, Alt and Right Win keys it presses. It resets
+its shortcut state on lock, unlock, suspend and resume, and retries rejected
+releases on the hook thread. Holding a modifier has no time limit.
 
 ## Build and check
 

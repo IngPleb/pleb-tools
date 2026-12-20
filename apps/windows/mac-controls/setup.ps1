@@ -24,7 +24,9 @@ $effectiveModifierLayout = if ($PSBoundParameters.ContainsKey('ModifierLayout'))
 }
 elseif (Test-Path -LiteralPath $receiptPath) {
     $existingLayoutReceipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
-    if ([string]$existingLayoutReceipt.modifierLayout -eq 'LeftAltCommand') { 'Swapped' } else { 'Standard' }
+    # Receipts created before layout selection used the standard modifiers.
+    if ($existingLayoutReceipt.PSObject.Properties.Name -contains 'modifierLayout' -and
+        [string]$existingLayoutReceipt.modifierLayout -eq 'LeftAltCommand') { 'Swapped' } else { 'Standard' }
 }
 else {
     'Standard'
@@ -38,13 +40,14 @@ $ownedKeyMappings = @(
 )
 $allOwnedKeySources = @($ownedKeyMappings.Source) + @('164')
 $ownedShortcutMappings = @(
+    @{ Source = '91;160;52'; Target = '92;160;83'; Description = 'Left Win + Left Shift + 4 -> Right Win + Left Shift + S' },
     @{ Source = '164;8'; Target = '163;8'; Description = 'Left Alt + Backspace -> Right Ctrl + Backspace' },
     @{ Source = '164;37'; Target = '163;37'; Description = 'Left Alt + Left -> Right Ctrl + Left' },
     @{ Source = '164;39'; Target = '163;39'; Description = 'Left Alt + Right -> Right Ctrl + Right' },
     @{ Source = '91;37'; Target = '36'; Description = 'Left Win + Left -> Home' },
     @{ Source = '91;39'; Target = '35'; Description = 'Left Win + Right -> End' }
 )
-$allOwnedShortcutSources = @('91;8', '91;37', '91;38', '91;39', '91;40', '164;8', '164;37', '164;38', '164;39', '164;40')
+$allOwnedShortcutSources = @('91;160;52', '91;8', '91;37', '91;38', '91;39', '91;40', '164;8', '164;37', '164;38', '164;39', '164;40')
 $ownedTextMappings = @(
     @{ Source = '18;74'; Text = "'"; Description = "Alt + J -> '" }
 )
@@ -190,7 +193,13 @@ function Merge-UniqueMappings {
 }
 
 function Stop-MacControls {
-    Get-Process -Name 'MacControls' -ErrorAction SilentlyContinue | Stop-Process -Force
+    $expected = Join-Path $installRoot 'MacControls.exe'
+    Get-Process -Name 'MacControls' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $expected } |
+        ForEach-Object {
+            Stop-Process -InputObject $_ -Force
+            if (!$_.WaitForExit(5000)) { throw "Could not stop $expected." }
+        }
 }
 
 function Get-PowerToysProcesses {
@@ -262,7 +271,7 @@ function Preview-Install {
         Write-Output "  Unrelated shortcuts preserved: $($ChangeSet.RemainingShortcuts.Count)"
         Write-Output "  Unrelated text shortcuts preserved: $($ChangeSet.RemainingTextMappings.Count)"
     }
-    Write-Output 'No machine settings were changed. Run install.ps1 -Apply to install.'
+    Write-Output 'Preview only. No settings changed.'
 }
 
 function Install-MacControls {
@@ -297,8 +306,10 @@ function Install-MacControls {
     if (Test-Path -LiteralPath $receiptPath) {
         $existingReceiptText = Get-Content -LiteralPath $receiptPath -Raw
     }
-    $previousApplicationArguments = if ($null -ne $existingReceiptText -and
-        [string](($existingReceiptText | ConvertFrom-Json).modifierLayout) -eq 'LeftAltCommand') {
+    $previousLayoutReceipt = if ($null -ne $existingReceiptText) { $existingReceiptText | ConvertFrom-Json } else { $null }
+    $previousApplicationArguments = if ($null -ne $previousLayoutReceipt -and
+        $previousLayoutReceipt.PSObject.Properties.Name -contains 'modifierLayout' -and
+        [string]$previousLayoutReceipt.modifierLayout -eq 'LeftAltCommand') {
         @('--swap-left-win-alt')
     }
     else {
@@ -307,7 +318,8 @@ function Install-MacControls {
 
     New-Item -ItemType Directory -Path $publishRoot -Force | Out-Null
     try {
-        dotnet publish $projectPath --configuration Release --runtime win-x64 --self-contained false --output $publishRoot --nologo
+        $runtime = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'win-arm64' } else { 'win-x64' }
+        dotnet publish $projectPath --configuration Release --runtime $runtime --self-contained false -p:PublishReadyToRun=true --output $publishRoot --nologo
         if ($LASTEXITCODE -ne 0) {
             throw "dotnet publish failed with exit code $LASTEXITCODE."
         }
@@ -364,7 +376,8 @@ function Install-MacControls {
             }
         }
 
-        if ($null -ne $profilePath) {
+        if ($null -ne $changeSet -and
+            ($changeSet.RemovedKeys.Count + $changeSet.RemovedShortcuts.Count + $changeSet.RemovedTextMappings.Count) -gt 0) {
             $profileBackupPath = Join-Path $stateRoot ("PowerToys-profile-before-install-{0}.json" -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
             Copy-Item -LiteralPath $profilePath -Destination $profileBackupPath
             if ([string]::IsNullOrWhiteSpace([string]$receipt.originalProfileSha256)) {
@@ -396,6 +409,9 @@ function Install-MacControls {
         $executablePath = Join-Path $installRoot 'MacControls.exe'
         [string[]]$applicationArguments = if ($effectiveModifierLayout -eq 'Swapped') { @('--swap-left-win-alt') } else { @() }
         $runValue = '"{0}"{1}' -f $executablePath, $(if ($effectiveModifierLayout -eq 'Swapped') { ' --swap-left-win-alt' } else { '' })
+        if (!(Test-Path -LiteralPath $runKeyPath)) {
+            New-Item -Path $runKeyPath -Force | Out-Null
+        }
         New-ItemProperty -Path $runKeyPath -Name $runValueName -PropertyType String -Value $runValue -Force | Out-Null
         $readyEventName = "PlebTools.MacControls.Setup.$PID.$([Guid]::NewGuid().ToString('N'))"
         $readyEvent = [Threading.EventWaitHandle]::new(
@@ -404,7 +420,7 @@ function Install-MacControls {
             $readyEventName)
         $applicationArguments += @('--ready-event', $readyEventName)
         $startedApplication = Start-Process -FilePath $executablePath -ArgumentList $applicationArguments -WindowStyle Hidden -PassThru
-        if (-not $readyEvent.WaitOne([TimeSpan]::FromSeconds(5))) {
+        if (-not $readyEvent.WaitOne([TimeSpan]::FromSeconds(20))) {
             throw 'Mac Controls did not confirm that its tray and keyboard hook started successfully.'
         }
         $startedApplication.Refresh()
@@ -416,7 +432,7 @@ function Install-MacControls {
             Remove-Item -LiteralPath $previousInstallRoot -Recurse -Force
             $previousInstallMoved = $false
         }
-        if ($null -ne $profilePath) {
+        if ($powerToysStopped) {
             Start-PowerToys
             $powerToysStopped = $false
         }
@@ -455,7 +471,9 @@ function Install-MacControls {
                 $previousInstallMoved = $false
             }
             if ($macControlsWasRunning) {
-                Start-Process -FilePath (Join-Path $installRoot 'MacControls.exe') -ArgumentList $previousApplicationArguments -WindowStyle Hidden
+                $restart = @{ FilePath = (Join-Path $installRoot 'MacControls.exe'); WindowStyle = 'Hidden' }
+                if ($previousApplicationArguments) { $restart.ArgumentList = $previousApplicationArguments }
+                Start-Process @restart
             }
         }
 
@@ -532,7 +550,7 @@ function Uninstall-MacControls {
         Write-Output "  Remove startup value: $runValueName"
         Write-Output "  Restore transferred PowerToys entries without overwriting newer mappings"
         Write-Output "  Remove application: $installRoot"
-        Write-Output 'No machine settings were changed. Run uninstall.ps1 -Apply to continue.'
+        Write-Output 'Preview only. No settings changed.'
         return
     }
 
@@ -543,7 +561,9 @@ function Uninstall-MacControls {
     try {
         if (Test-Path -LiteralPath $receiptPath) {
             $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
-            if (-not [string]::IsNullOrWhiteSpace([string]$receipt.profilePath) -and (Test-Path -LiteralPath $receipt.profilePath)) {
+            $hasMappings = $receipt.removedKeys -or $receipt.removedShortcuts -or
+                ($receipt.PSObject.Properties.Name -contains 'removedTextMappings' -and $receipt.removedTextMappings)
+            if ($hasMappings -and -not [string]::IsNullOrWhiteSpace([string]$receipt.profilePath) -and (Test-Path -LiteralPath $receipt.profilePath)) {
                 $profile = Get-Content -LiteralPath $receipt.profilePath -Raw | ConvertFrom-Json
                 New-Item -ItemType Directory -Path $stateRoot -Force | Out-Null
                 $backupPath = Join-Path $stateRoot ("PowerToys-profile-before-uninstall-{0}.json" -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))

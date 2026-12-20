@@ -6,6 +6,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <ApplicationIcon>AppExpose.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <!-- The mixed WPF/WinForms tray app requires the WPF process manifest below;
@@ -15,6 +16,7 @@
     <RootNamespace>PlebTools.AppExpose</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\HookThread.cs" Link="HookThread.cs" />
     <Compile Remove="AppExpose.Tests\**\*.cs" />
     <EmbeddedResource Remove="AppExpose.Tests\**\*" />
     <None Remove="AppExpose.Tests\**\*" />

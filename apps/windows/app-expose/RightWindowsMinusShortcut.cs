@@ -18,7 +18,7 @@ internal sealed class RightWindowsMinusShortcut : IDisposable
     private const uint NumpadMinusScanCode = 0x4A;
     private const uint LayoutMinusScanCode = 0x35;
     private const uint KeyUpFlag = 0x0002;
-    private static readonly nuint ReplayMarker = 0x415850;
+    private const nuint ReplayMarker = HookThread.AppExposeReplayMarker;
 
     private readonly NativeMethods.LowLevelKeyboardProc _callback;
     private nint _hook;
@@ -51,7 +51,7 @@ internal sealed class RightWindowsMinusShortcut : IDisposable
             System.Runtime.InteropServices.Marshal.PtrToStructure<NativeMethods.KBDLLHOOKSTRUCT>(data);
 
         // Events replayed by this hook must pass through without being interpreted again.
-        if (keyboard.ExtraInfo == ReplayMarker)
+        if (keyboard.ExtraInfo == ReplayMarker || keyboard.ExtraInfo == HookThread.ScreenshotMarker)
         {
             return NativeMethods.CallNextHookEx(_hook, code, message, data);
         }
@@ -63,6 +63,7 @@ internal sealed class RightWindowsMinusShortcut : IDisposable
         {
             if (isDown)
             {
+                if (_rightWindowsDown) return 1;
                 _rightWindowsDown = true;
                 _rightWindowsForwarded = false;
                 _shortcutTriggered = false;
@@ -142,10 +143,18 @@ internal sealed class RightWindowsMinusShortcut : IDisposable
         _suppressMinusUp = false;
     }
 
+    internal void ResetModifiers()
+    {
+        if (_rightWindowsForwarded)
+            NativeMethods.keybd_event((byte)RightWindowsKey, 0, KeyUpFlag, ReplayMarker);
+        Reset();
+    }
+
     public void Dispose()
     {
         if (_hook != nint.Zero)
         {
+            ResetModifiers();
             NativeMethods.UnhookWindowsHookEx(_hook);
             _hook = nint.Zero;
         }

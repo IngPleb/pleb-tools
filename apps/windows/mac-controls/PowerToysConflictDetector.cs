@@ -16,6 +16,7 @@ internal static class PowerToysConflictDetector
 {
     private static readonly HashSet<string> EditingShortcutSources =
     [
+        "91;160;52",
         "91;8",
         "91;37",
         "91;38",

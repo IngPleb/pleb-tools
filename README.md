@@ -2,8 +2,31 @@
 
 Small tools for Windows, games, and everyday fixes.
 
-This is a growing collection. Each tool lives in its own folder with setup,
-usage, and rollback instructions.
+## Set up Windows 11
+
+Double-click **setup.cmd** in the repository root, or run these commands in PowerShell.
+
+```powershell
+git clone https://github.com/IngPleb/pleb-tools.git
+cd pleb-tools
+.\setup.cmd
+```
+
+1. Choose both apps or just one. For Mac Controls, pick Left Win or Left Alt as Command. Enter keeps your current layout and defaults to Left Win on a fresh install.
+2. Review the preview. Mac Controls also swaps Y/Z and remaps the OEM layout key. Setup backs up the active PowerToys profile before transferring recognized overlapping mappings.
+3. If the .NET 10 SDK is missing, setup offers to install it with WinGet. You can also [install the SDK manually](https://dotnet.microsoft.com/download/dotnet/10.0). The first build needs internet access.
+4. Type **y** to install. Each app starts immediately and at sign-in for your account. Look in the tray overflow for the Command or tiled-window icon.
+
+Run setup again to update. The apps install separately, so a failure in the second leaves the first installed.
+
+| Command | What it does |
+| --- | --- |
+| `.\setup.cmd -Preview` | Check both apps without installing anything |
+| `.\setup.cmd -Tool MacControls -Layout Swapped` | Choose Left Alt as Command and Left Win as Option |
+| `.\setup.cmd -Tool AppExpose` | Install just the window switcher |
+| `.\setup.cmd -Uninstall` | Choose what to remove and confirm |
+
+If typing turns into shortcuts, release the keys and **tap Escape twice** or choose **Reset modifiers** from the Mac Controls tray menu.
 
 ## Windows applications
 

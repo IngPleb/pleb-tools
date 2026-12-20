@@ -8,6 +8,7 @@ namespace PlebTools.MacControls;
 internal sealed class MacControlsContext : ApplicationContext
 {
     private readonly MacKeyboardHook _keyboardHook;
+    private readonly HookThread _worker;
     private readonly NotifyIcon _trayIcon;
     private readonly ToolStripMenuItem _enabledItem;
     private readonly bool _swapLeftWinAlt;
@@ -38,6 +39,7 @@ internal sealed class MacControlsContext : ApplicationContext
 
         var menu = new ContextMenuStrip();
         menu.Items.Add(_enabledItem);
+        menu.Items.Add("Reset modifiers", null, (_, _) => ResetModifiers());
         menu.Items.Add("Shortcut reference", null, (_, _) => ShowShortcutReference());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit", null, (_, _) => ExitThread());
@@ -45,7 +47,7 @@ internal sealed class MacControlsContext : ApplicationContext
         _trayIcon = new NotifyIcon
         {
             Text = "Mac Controls: enabled",
-            Icon = SystemIcons.Application,
+            Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!) ?? SystemIcons.Application,
             ContextMenuStrip = menu,
             Visible = true,
         };
@@ -53,14 +55,21 @@ internal sealed class MacControlsContext : ApplicationContext
 
         // Install the global hook only after every fallible tray/UI object has
         // been created, so a constructor failure cannot leave an orphaned hook.
-        if (!_keyboardHook.Start())
+        try
+        {
+            _worker = new HookThread(_keyboardHook.Start, _keyboardHook.Dispose, _keyboardHook.ResetModifiers);
+        }
+        catch
         {
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
-            _keyboardHook.Dispose();
-            throw new InvalidOperationException(
-                "The global keyboard hook could not be installed. Restart Mac Controls and try again.");
+            throw;
         }
+    }
+
+    private void ResetModifiers()
+    {
+        if (_enabled) _worker.Invoke(_keyboardHook.ResetModifiers);
     }
 
     private void SetEnabled(bool enabled)
@@ -73,7 +82,9 @@ internal sealed class MacControlsContext : ApplicationContext
         _enabled = enabled;
         if (enabled)
         {
-            if (!_keyboardHook.Start())
+            bool started = false;
+            _worker.Invoke(() => started = _keyboardHook.Start());
+            if (!started)
             {
                 _enabled = false;
                 _enabledItem.Checked = false;
@@ -86,7 +97,7 @@ internal sealed class MacControlsContext : ApplicationContext
         }
         else
         {
-            _keyboardHook.Stop();
+            _worker.Invoke(_keyboardHook.Stop);
         }
 
         _trayIcon.Text = _enabled ? "Mac Controls: enabled" : "Mac Controls: suspended";
@@ -97,6 +108,7 @@ internal sealed class MacControlsContext : ApplicationContext
         string commandKey = _swapLeftWinAlt ? "Left Alt" : "Left Win";
         string optionKey = _swapLeftWinAlt ? "Left Win" : "Left Alt";
         MessageBox.Show(
+            "Left Win + Left Shift + Č (4): capture part of the screen\n\n" +
             $"{commandKey} behaves like Command (Ctrl for ordinary shortcuts).\n\n" +
             $"{commandKey} + Left/Right: start/end of line\n" +
             $"{commandKey} + Up/Down: start/end of document\n" +
@@ -107,7 +119,8 @@ internal sealed class MacControlsContext : ApplicationContext
             $"Other {optionKey} chords: normal Windows Alt shortcuts\n" +
             $"{optionKey} + J: insert an apostrophe\n\n" +
             "Y/Z and the OEM layout key use the existing personal swaps.\n\n" +
-            "Hold Shift with any navigation shortcut to extend the selection.",
+            "Hold Shift with any navigation shortcut to extend the selection.\n" +
+            "Tap Escape twice to reset stuck modifiers.",
             "Mac Controls shortcuts",
             MessageBoxButtons.OK,
             MessageBoxIcon.Information);
@@ -115,7 +128,8 @@ internal sealed class MacControlsContext : ApplicationContext
 
     protected override void ExitThreadCore()
     {
-        _keyboardHook.Dispose();
+        _enabled = false;
+        _worker.Dispose();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
         base.ExitThreadCore();

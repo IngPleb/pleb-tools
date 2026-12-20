@@ -5,11 +5,13 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <ApplicationIcon>MacControls.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>MacControls</AssemblyName>
     <RootNamespace>PlebTools.MacControls</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\HookThread.cs" Link="HookThread.cs" />
     <Compile Remove="MacControls.Tests\**\*.cs" />
     <EmbeddedResource Remove="MacControls.Tests\**\*" />
     <None Remove="MacControls.Tests\**\*" />

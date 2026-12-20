@@ -47,6 +47,13 @@ if (args.Contains("--integration", StringComparer.OrdinalIgnoreCase))
 
 var tests = new (string Name, Action Run)[]
 {
+    ("Screenshot uses physical Left Win in either layout and press order", Screenshot),
+    ("Screenshot ignores Right Shift and balances short writes", ScreenshotEdges),
+    ("Rejected key-ups retry without keeping a layer active", RetryFailedReleases),
+    ("Recovery clears missing key-ups in either layout", RecoverMissingUps),
+    ("Reset releases forwarded Shift and respects physical Ctrl", ResetOwnership),
+    ("Short input writes release temporary Ctrl", ShortInputWrite),
+    ("Hook thread starts, dispatches and stops on one thread", HookThreadLifecycle),
     ("Command Left maps to line start", CommandLeftMapsToLineStart),
     ("Command Right maps to line end", CommandRightMapsToLineEnd),
     ("Command Up maps to document start", CommandUpMapsToDocumentStart),
@@ -339,4 +346,141 @@ static void Assert(bool condition, string message)
     {
         throw new InvalidOperationException(message);
     }
+}
+
+static void RetryFailedReleases()
+{
+    var output = new List<KeyboardStroke>();
+    bool blocked = false;
+    using var hook = new MacKeyboardHook(write: keys =>
+    {
+        if (blocked) return 0;
+        output.AddRange(keys);
+        return keys.Count;
+    });
+    hook.ProcessKey(VirtualKeys.LeftWindows, true);
+    hook.ProcessKey(VirtualKeys.LeftAlt, true);
+    hook.ProcessKey(0x58, true);
+    blocked = true;
+    hook.ProcessKey(VirtualKeys.LeftAlt, false);
+    hook.ProcessKey(VirtualKeys.LeftWindows, false);
+    blocked = false;
+    Assert(!hook.ProcessKey(VirtualKeys.Left, true), "Editing layer stayed active");
+    hook.RetryReleases();
+    hook.RetryReleases();
+    AssertSequence(output, KeyboardStroke.Down(VirtualKeys.LeftControl),
+        KeyboardStroke.Down(VirtualKeys.LeftAlt), KeyboardStroke.Up(VirtualKeys.LeftAlt),
+        KeyboardStroke.Up(VirtualKeys.LeftControl));
+}
+
+static void RecoverMissingUps()
+{
+    foreach (bool swapped in new[] { false, true })
+    {
+        ushort command = swapped ? VirtualKeys.LeftAlt : VirtualKeys.LeftWindows;
+        ushort option = swapped ? VirtualKeys.LeftWindows : VirtualKeys.LeftAlt;
+        var output = new List<KeyboardStroke>();
+        using var hook = new MacKeyboardHook(command, option, write: keys =>
+        {
+            output.AddRange(keys);
+            return keys.Count;
+        });
+        hook.ProcessKey(command, true);
+        hook.ProcessKey(0x1B, true);
+        hook.ProcessKey(0x1B, false);
+        hook.ProcessKey(0x1B, true);
+        Assert(!hook.ProcessKey(VirtualKeys.Left, true), "Command remained active");
+        hook.ProcessKey(option, true);
+        hook.ProcessKey(0x58, true);
+        hook.ResetModifiers();
+        Assert(!hook.ProcessKey(VirtualKeys.Right, true), "Option remained active");
+        AssertSequence(output, KeyboardStroke.Down(VirtualKeys.LeftControl),
+            KeyboardStroke.Up(VirtualKeys.LeftControl), KeyboardStroke.Down(VirtualKeys.LeftAlt),
+            KeyboardStroke.Up(VirtualKeys.LeftAlt));
+    }
+}
+
+static void ShortInputWrite()
+{
+    var output = new List<KeyboardStroke>();
+    using var hook = new MacKeyboardHook(write: keys => { output.Add(keys[0]); return 1; });
+    hook.ProcessKey(VirtualKeys.LeftAlt, true);
+    hook.ProcessKey(VirtualKeys.Left, true);
+    hook.ProcessKey(VirtualKeys.LeftAlt, false);
+    AssertSequence(output, KeyboardStroke.Down(VirtualKeys.RightControl), KeyboardStroke.Up(VirtualKeys.RightControl));
+}
+
+static void HookThreadLifecycle()
+{
+    int started = 0, invoked = 0, stopped = 0;
+    using (var worker = new PlebTools.HookThread(
+        () => { started = Environment.CurrentManagedThreadId; return true; },
+        () => stopped = Environment.CurrentManagedThreadId))
+        worker.Invoke(() => invoked = Environment.CurrentManagedThreadId);
+    Assert(started != Environment.CurrentManagedThreadId && started == invoked && invoked == stopped,
+        "Hook lifecycle crossed threads");
+}
+
+static void ResetOwnership()
+{
+    var output = new List<KeyboardStroke>();
+    using var hook = new MacKeyboardHook(write: keys => { output.AddRange(keys); return keys.Count; });
+    hook.ProcessKey(VirtualKeys.LeftWindows, true);
+    hook.ProcessKey(VirtualKeys.LeftShift, true);
+    hook.ProcessKey(0x43, true);
+    hook.ProcessKey(VirtualKeys.LeftControl, true);
+    hook.ResetModifiers();
+    AssertSequence(output, KeyboardStroke.Down(VirtualKeys.LeftControl),
+        KeyboardStroke.Down(VirtualKeys.LeftShift), KeyboardStroke.Up(VirtualKeys.LeftShift));
+}
+
+static void Screenshot()
+{
+    foreach (bool swapped in new[] { false, true })
+    foreach (bool shiftFirst in new[] { false, true })
+    {
+        var output = new List<KeyboardStroke>();
+        using var hook = new MacKeyboardHook(
+            swapped ? VirtualKeys.LeftAlt : VirtualKeys.LeftWindows,
+            swapped ? VirtualKeys.LeftWindows : VirtualKeys.LeftAlt,
+            write: keys => { output.AddRange(keys); return keys.Count; });
+        if (shiftFirst) hook.ProcessKey(VirtualKeys.LeftShift, true);
+        hook.ProcessKey(VirtualKeys.LeftWindows, true);
+        if (!shiftFirst) hook.ProcessKey(VirtualKeys.LeftShift, true);
+        Assert(hook.ProcessKey(0x34, true), "4 leaked");
+        Assert(hook.ProcessKey(0x34, true), "Repeat leaked");
+        hook.ProcessKey(VirtualKeys.LeftWindows, false);
+        hook.ProcessKey(VirtualKeys.LeftShift, false);
+        Assert(hook.ProcessKey(0x34, false), "4 release leaked");
+        var expected = new List<KeyboardStroke>();
+        if (!swapped) expected.AddRange([KeyboardStroke.Down(VirtualKeys.LeftControl), KeyboardStroke.Up(VirtualKeys.LeftControl)]);
+        expected.Add(KeyboardStroke.Down(VirtualKeys.RightWindows));
+        if (!shiftFirst) expected.Add(KeyboardStroke.Down(VirtualKeys.LeftShift));
+        expected.AddRange([KeyboardStroke.Down(0x53), KeyboardStroke.Up(0x53)]);
+        if (!shiftFirst) expected.Add(KeyboardStroke.Up(VirtualKeys.LeftShift));
+        expected.Add(KeyboardStroke.Up(VirtualKeys.RightWindows));
+        if (!swapped) expected.AddRange([KeyboardStroke.Down(VirtualKeys.LeftControl), KeyboardStroke.Up(VirtualKeys.LeftControl)]);
+        AssertSequence(output, expected.ToArray());
+    }
+}
+
+static void ScreenshotEdges()
+{
+    var output = new List<KeyboardStroke>();
+    using var hook = new MacKeyboardHook(write: keys =>
+    {
+        int sent = Math.Min(3, keys.Count);
+        output.AddRange(keys.Take(sent));
+        return sent;
+    });
+    hook.ProcessKey(VirtualKeys.LeftWindows, true);
+    hook.ProcessKey(VirtualKeys.RightShift, true);
+    Assert(!hook.ProcessKey(0x34, true), "Right Shift triggered a screenshot");
+    hook.ProcessKey(0x34, false);
+    hook.ProcessKey(VirtualKeys.RightShift, false);
+    hook.ProcessKey(VirtualKeys.LeftShift, true);
+    hook.ProcessKey(0x34, true);
+    AssertSequence(output, KeyboardStroke.Down(VirtualKeys.LeftControl), KeyboardStroke.Up(VirtualKeys.LeftControl),
+        KeyboardStroke.Down(VirtualKeys.RightWindows), KeyboardStroke.Down(VirtualKeys.LeftShift),
+        KeyboardStroke.Up(VirtualKeys.LeftShift), KeyboardStroke.Up(VirtualKeys.RightWindows));
 }

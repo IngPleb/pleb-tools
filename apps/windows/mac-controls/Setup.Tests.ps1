@@ -17,7 +17,7 @@ try {
         '{"properties":{"activeConfiguration":{"value":"default"}}}',
         [Text.UTF8Encoding]::new($false))
     $fixture = @'
-{"remapKeys":{"inProcess":[{"originalKeys":"89","newRemapKeys":"90"},{"originalKeys":"90","newRemapKeys":"89"},{"originalKeys":"220","newRemapKeys":"226"},{"originalKeys":"91","newRemapKeys":"162"}]},"remapKeysToText":{"inProcess":[]},"remapShortcuts":{"global":[{"originalKeys":"164;8","exactMatch":false,"operationType":0,"newRemapKeys":"163;8"},{"originalKeys":"164;37","exactMatch":false,"operationType":0,"newRemapKeys":"163;37"},{"originalKeys":"164;39","exactMatch":false,"operationType":0,"newRemapKeys":"163;39"},{"originalKeys":"91;37","exactMatch":false,"newRemapKeys":"36"},{"originalKeys":"91;39","exactMatch":false,"newRemapKeys":"35"}],"appSpecific":[]},"remapShortcutsToText":{"global":[{"originalKeys":"18;74","exactMatch":false,"unicodeText":"'"}],"appSpecific":[]}}
+{"remapKeys":{"inProcess":[{"originalKeys":"89","newRemapKeys":"90"},{"originalKeys":"90","newRemapKeys":"89"},{"originalKeys":"220","newRemapKeys":"226"},{"originalKeys":"91","newRemapKeys":"162"}]},"remapKeysToText":{"inProcess":[]},"remapShortcuts":{"global":[{"originalKeys":"91;160;52","newRemapKeys":"92;160;83"},{"originalKeys":"164;8","exactMatch":false,"operationType":0,"newRemapKeys":"163;8"},{"originalKeys":"164;37","exactMatch":false,"operationType":0,"newRemapKeys":"163;37"},{"originalKeys":"164;39","exactMatch":false,"operationType":0,"newRemapKeys":"163;39"},{"originalKeys":"91;37","exactMatch":false,"newRemapKeys":"36"},{"originalKeys":"91;39","exactMatch":false,"newRemapKeys":"35"}],"appSpecific":[]},"remapShortcutsToText":{"global":[{"originalKeys":"18;74","exactMatch":false,"unicodeText":"'"}],"appSpecific":[]}}
 '@
     $profilePath = Join-Path $keyboardManager 'default.json'
     [IO.File]::WriteAllText($profilePath, $fixture, [Text.UTF8Encoding]::new($false))
@@ -26,7 +26,7 @@ try {
 
     $changeSet = Get-PowerToysChangeSet -ProfilePath $profilePath
     Assert-Equal 4 $changeSet.RemovedKeys.Count 'Owned key count differs.'
-    Assert-Equal 5 $changeSet.RemovedShortcuts.Count 'Overlapping shortcut count differs.'
+    Assert-Equal 6 $changeSet.RemovedShortcuts.Count 'Overlapping shortcut count differs.'
     Assert-Equal 1 $changeSet.RemovedTextMappings.Count 'Owned text shortcut count differs.'
     Assert-Equal 0 $changeSet.RemainingKeys.Count 'Owned keys were not fully transferred.'
 
@@ -49,7 +49,7 @@ try {
     $mergedShortcuts = @(Merge-UniqueMappings -Existing $changeSet.RemovedShortcuts -Added $changeSet.RemovedShortcuts)
     $mergedTextMappings = @(Merge-UniqueMappings -Existing $changeSet.RemovedTextMappings -Added $changeSet.RemovedTextMappings)
     Assert-Equal 4 $mergedKeys.Count 'Receipt merge duplicated a key mapping.'
-    Assert-Equal 5 $mergedShortcuts.Count 'Receipt merge duplicated shortcut mappings.'
+    Assert-Equal 6 $mergedShortcuts.Count 'Receipt merge duplicated shortcut mappings.'
     Assert-Equal 1 $mergedTextMappings.Count 'Receipt merge duplicated a text mapping.'
 
     $receipt = [pscustomobject]@{
@@ -61,7 +61,7 @@ try {
     Write-JsonAtomic -Path $profilePath -Value $migrated
     $restored = Get-PowerToysChangeSet -ProfilePath $profilePath
     Assert-Equal 4 $restored.RemovedKeys.Count 'Rollback did not restore the key mappings.'
-    Assert-Equal 5 $restored.RemovedShortcuts.Count 'Rollback did not restore the shortcuts.'
+    Assert-Equal 6 $restored.RemovedShortcuts.Count 'Rollback did not restore the shortcuts.'
     Assert-Equal 1 $restored.RemovedTextMappings.Count 'Rollback did not restore the text shortcut.'
 
     Write-Output 'PASS PowerToys migration preserves unrelated mappings'

@@ -25,6 +25,8 @@ internal static class VirtualKeys
     internal const ushort F23 = 0x86;
     internal const ushort F24 = 0x87;
 
+    internal const ushort CzechCaronC = 0x34; // Number-row 4 on Czech QWERTY
+    internal const ushort S = 0x53;
     internal const ushort Y = 0x59;
     internal const ushort Z = 0x5A;
     internal const ushort J = 0x4A;

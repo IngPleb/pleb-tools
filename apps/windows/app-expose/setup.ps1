@@ -33,7 +33,13 @@ function Get-ExistingRunValue {
 }
 
 function Stop-AppExpose {
-    Get-Process -Name 'AppExpose' -ErrorAction SilentlyContinue | Stop-Process -Force
+    $expected = Join-Path $installRoot 'AppExpose.exe'
+    Get-Process -Name 'AppExpose' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $expected } |
+        ForEach-Object {
+            Stop-Process -InputObject $_ -Force
+            if (!$_.WaitForExit(5000)) { throw "Could not stop $expected." }
+        }
 }
 
 function Preview-Install {
@@ -41,7 +47,7 @@ function Preview-Install {
     Write-Output "  Application: $installRoot"
     Write-Output "  Startup: HKCU Run value $runValueName"
     Write-Output '  Start and verify the notification-area app'
-    Write-Output 'No machine settings were changed. Run install.ps1 -Apply to install.'
+    Write-Output 'Preview only. No settings changed.'
 }
 
 function Install-AppExpose {
@@ -68,7 +74,8 @@ function Install-AppExpose {
 
     New-Item -ItemType Directory -Path $publishRoot -Force | Out-Null
     try {
-        dotnet publish $projectPath --configuration Release --runtime win-x64 --self-contained false --output $publishRoot --nologo
+        $runtime = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'win-arm64' } else { 'win-x64' }
+        dotnet publish $projectPath --configuration Release --runtime $runtime --self-contained false -p:PublishReadyToRun=true --output $publishRoot --nologo
         if ($LASTEXITCODE -ne 0) {
             throw "dotnet publish failed with exit code $LASTEXITCODE."
         }
@@ -106,7 +113,9 @@ function Install-AppExpose {
             [Text.UTF8Encoding]::new($false))
 
         $executablePath = Join-Path $installRoot 'AppExpose.exe'
-        New-Item -ItemType Directory -Path $runKeyPath -Force | Out-Null
+        if (!(Test-Path -LiteralPath $runKeyPath)) {
+            New-Item -Path $runKeyPath -Force | Out-Null
+        }
         New-ItemProperty -Path $runKeyPath -Name $runValueName -PropertyType String -Value ('"{0}"' -f $executablePath) -Force | Out-Null
 
         $readyEventName = "PlebTools.AppExpose.Setup.$PID.$([Guid]::NewGuid().ToString('N'))"
@@ -115,7 +124,7 @@ function Install-AppExpose {
             [Threading.EventResetMode]::AutoReset,
             $readyEventName)
         $startedApplication = Start-Process -FilePath $executablePath -ArgumentList @('--ready-event', $readyEventName) -WindowStyle Hidden -PassThru
-        if (-not $readyEvent.WaitOne([TimeSpan]::FromSeconds(5))) {
+        if (-not $readyEvent.WaitOne([TimeSpan]::FromSeconds(20))) {
             throw 'App Expose did not confirm that its tray and shortcut hook started successfully.'
         }
         $startedApplication.Refresh()
@@ -178,7 +187,7 @@ function Uninstall-AppExpose {
         Write-Output "  Remove startup value: $runValueName"
         Write-Output "  Remove application: $installRoot"
         Write-Output "  Preserve audit receipt: $receiptPath"
-        Write-Output 'No machine settings were changed. Run uninstall.ps1 -Apply to continue.'
+        Write-Output 'Preview only. No settings changed.'
         return
     }
 

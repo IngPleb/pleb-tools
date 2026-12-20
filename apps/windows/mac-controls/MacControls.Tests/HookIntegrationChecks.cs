@@ -665,8 +665,20 @@ internal static class HookIntegrationChecks
                 _editor.SelectionStart = caret;
                 _editor.SelectionLength = 0;
                 _lastAltShortcutKey = null;
-                FocusEditor(_form!, _editor);
             });
+
+            // Start may still be closing after a replayed Windows tap. Let
+            // the editor pump messages before checking focus again.
+            for (int attempt = 0; attempt < 20; attempt++)
+            {
+                if (Invoke(() =>
+                {
+                    FocusEditor(_form!, _editor!);
+                    return NativeMethods.GetForegroundWindow() == _form!.Handle && _editor!.Focused;
+                })) return;
+                Thread.Sleep(50);
+            }
+            throw new InvalidOperationException("Refusing to send test input without editor focus.");
         }
 
         internal Keys? LastAltShortcutKey() => Invoke(() => _lastAltShortcutKey);
@@ -693,6 +705,7 @@ internal static class HookIntegrationChecks
 
         private void RunMessageLoop()
         {
+            HookThread? worker = null;
             try
             {
                 Application.EnableVisualStyles();
@@ -705,10 +718,7 @@ internal static class HookIntegrationChecks
                         commandKey: CommandKey,
                         optionKey: OptionKey,
                         copilotKey: _copilotKey);
-                    if (!_hook.Start())
-                    {
-                        throw new InvalidOperationException("The low-level keyboard hook could not be installed.");
-                    }
+                    worker = new HookThread(_hook.Start, _hook.Dispose, _hook.ResetModifiers);
                 }
 
                 using var form = new Form
@@ -749,7 +759,7 @@ internal static class HookIntegrationChecks
             }
             finally
             {
-                _hook?.Dispose();
+                worker?.Dispose();
                 _hook = null;
             }
         }

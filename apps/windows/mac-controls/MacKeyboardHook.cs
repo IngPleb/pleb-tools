@@ -60,6 +60,10 @@ internal sealed class MacKeyboardHook : IDisposable
     private readonly ushort _commandKey;
     private readonly ushort _optionKey;
     private readonly ushort? _copilotKey;
+    private readonly Func<IReadOnlyList<KeyboardStroke>, int>? _write;
+    private readonly HashSet<ushort> _pendingReleases = [];
+    private readonly System.Windows.Forms.Timer _retry = new() { Interval = 150 };
+    private long? _lastEscapeUp;
     private nint _hook;
     private bool _commandDown;
     private bool _passthroughCommandUntilReleased;
@@ -75,6 +79,7 @@ internal sealed class MacKeyboardHook : IDisposable
     private bool _copilotKeyDown;
     private bool _copilotRightWindowsDown;
     private bool _pendingCopilotShift;
+    private bool _forwardedShift;
     private bool _leftShiftDown;
     private bool _rightShiftDown;
     private bool _disposed;
@@ -93,13 +98,16 @@ internal sealed class MacKeyboardHook : IDisposable
         ushort commandKey = VirtualKeys.LeftWindows,
         ushort optionKey = VirtualKeys.LeftAlt,
         IReadOnlyDictionary<ushort, string>? leftAltTextShortcuts = null,
-        ushort? copilotKey = VirtualKeys.F23)
+        ushort? copilotKey = VirtualKeys.F23,
+        Func<IReadOnlyList<KeyboardStroke>, int>? write = null)
     {
         _commandKey = commandKey;
         _optionKey = optionKey;
         _leftAltTextShortcuts = leftAltTextShortcuts ?? OwnedLeftAltTextShortcuts;
         _copilotKey = copilotKey;
         _callback = HandleKeyboardEvent;
+        _write = write;
+        _retry.Tick += (_, _) => RetryReleases();
     }
 
     public bool Start()
@@ -112,29 +120,36 @@ internal sealed class MacKeyboardHook : IDisposable
         RefreshPhysicalModifierState();
         _passthroughCommandUntilReleased = IsPhysicalKeyDown(_commandKey);
         _passthroughOptionUntilReleased = IsPhysicalKeyDown(_optionKey);
-        ReleaseStaleOwnedModifiers();
+        RetryReleases();
         _hook = NativeMethods.SetWindowsHookEx(LowLevelKeyboardHook, _callback, nint.Zero, 0);
         return _hook != nint.Zero;
     }
 
     public void Stop()
     {
-        ReleaseCopilotRightWindows();
-        ReleaseMappedControl();
-        ReleaseForwardedOption();
+        ResetModifiers();
         if (_hook != nint.Zero)
         {
             NativeMethods.UnhookWindowsHookEx(_hook);
             _hook = nint.Zero;
         }
 
-        // Retry after removing the hook if SendInput was transiently rejected
-        // while the callback chain was active.
+        RetryReleases();
+    }
+
+    // A session change can swallow a physical key-up. Release only keys we own.
+    internal void ResetModifiers()
+    {
         ReleaseCopilotRightWindows();
         ReleaseMappedControl();
         ReleaseForwardedOption();
-
+        if (_forwardedShift)
+        {
+            SendRelease(VirtualKeys.LeftShift);
+            _forwardedShift = false;
+        }
         ResetState();
+        _lastEscapeUp = null;
     }
 
     private nint HandleKeyboardEvent(int code, nint message, nint data)
@@ -146,7 +161,8 @@ internal sealed class MacKeyboardHook : IDisposable
 
         NativeMethods.KBDLLHOOKSTRUCT keyboard =
             Marshal.PtrToStructure<NativeMethods.KBDLLHOOKSTRUCT>(data);
-        if (keyboard.ExtraInfo == ReplayMarker)
+        if (keyboard.ExtraInfo == ReplayMarker || keyboard.ExtraInfo == HookThread.AppExposeReplayMarker ||
+            keyboard.ExtraInfo == HookThread.ScreenshotMarker)
         {
             return NativeMethods.CallNextHookEx(_hook, code, message, data);
         }
@@ -160,7 +176,26 @@ internal sealed class MacKeyboardHook : IDisposable
             return NativeMethods.CallNextHookEx(_hook, code, message, data);
         }
 
-        ushort key = checked((ushort)keyboard.VirtualKey);
+        return ProcessKey((ushort)keyboard.VirtualKey, isDown)
+            ? 1
+            : NativeMethods.CallNextHookEx(_hook, code, message, data);
+    }
+
+    internal bool ProcessKey(ushort key, bool isDown)
+    {
+        bool isUp = !isDown;
+        if (key == 0x1B) // Two separate Escape taps, never auto-repeat.
+        {
+            long now = Environment.TickCount64;
+            if (isDown && _lastEscapeUp is long previous && now - previous <= 600)
+                ResetModifiers();
+            _lastEscapeUp = isUp ? now : null;
+        }
+        else if (isDown)
+        {
+            _lastEscapeUp = null;
+        }
+
         if (key == _commandKey)
         {
             if (_passthroughCommandUntilReleased)
@@ -170,7 +205,7 @@ internal sealed class MacKeyboardHook : IDisposable
                     _passthroughCommandUntilReleased = false;
                 }
 
-                return NativeMethods.CallNextHookEx(_hook, code, message, data);
+                return false;
             }
 
             if (isDown && !_commandDown)
@@ -185,7 +220,7 @@ internal sealed class MacKeyboardHook : IDisposable
                 TryReleaseCopilotRightWindows();
             }
 
-            return 1;
+            return true;
         }
 
         if (key == _optionKey)
@@ -197,7 +232,7 @@ internal sealed class MacKeyboardHook : IDisposable
                     _passthroughOptionUntilReleased = false;
                 }
 
-                return NativeMethods.CallNextHookEx(_hook, code, message, data);
+                return false;
             }
 
             if (isDown)
@@ -209,7 +244,7 @@ internal sealed class MacKeyboardHook : IDisposable
                     _optionShortcutUsed = false;
                 }
 
-                return 1;
+                return true;
             }
 
             if (isUp && _optionDown)
@@ -220,16 +255,10 @@ internal sealed class MacKeyboardHook : IDisposable
                     ReplayOptionPress();
                 }
 
-                if (!ReleaseForwardedOption())
-                {
-                    // Keep ownership state so Stop can retry. The physical
-                    // key-up is still suppressed because its down was.
-                    return 1;
-                }
-
+                ReleaseForwardedOption();
                 ResetOptionState();
                 TryReleaseCopilotRightWindows();
-                return 1;
+                return true;
             }
 
             if (isUp)
@@ -237,13 +266,13 @@ internal sealed class MacKeyboardHook : IDisposable
                 // Left Alt-down is always suppressed while this hook owns it,
                 // so its physical key-up must never balance a synthetic down.
                 ReleaseForwardedOption();
-                return 1;
+                return true;
             }
         }
 
         if (isUp && _suppressedActionKeys.Remove(key))
         {
-            return 1;
+            return true;
         }
 
         if (_copilotKey is not null && key == VirtualKeys.LeftShift)
@@ -252,14 +281,14 @@ internal sealed class MacKeyboardHook : IDisposable
             {
                 // The Zephyrus repeats the full LWin+LShift+F23 down sequence
                 // while Copilot is held. Keep every repeated Shift-down owned.
-                return 1;
+                return true;
             }
 
             if (isDown && !_leftShiftDown && (_commandDown || _optionDown))
             {
                 _leftShiftDown = true;
                 _pendingCopilotShift = true;
-                return 1;
+                return true;
             }
 
             if (isUp && _pendingCopilotShift)
@@ -267,24 +296,33 @@ internal sealed class MacKeyboardHook : IDisposable
                 _leftShiftDown = false;
                 _pendingCopilotShift = false;
                 TryReleaseCopilotRightWindows();
-                return 1;
+                return true;
             }
         }
 
         if (_copilotKey is ushort copilotKey && key == copilotKey)
         {
-            return HandleCopilotKey(isDown, isUp)
-                ? 1
-                : NativeMethods.CallNextHookEx(_hook, code, message, data);
+            return HandleCopilotKey(isDown, isUp);
+        }
+
+        if (key == VirtualKeys.CzechCaronC && isDown)
+        {
+            if (_suppressedActionKeys.Contains(key)) return true;
+            if (TryScreenshot())
+            {
+                _suppressedActionKeys.Add(key);
+                return true;
+            }
         }
 
         if (isDown && _pendingCopilotShift && !_copilotKeyDown)
         {
             if (!Send([KeyboardStroke.Down(VirtualKeys.LeftShift)]))
             {
-                return NativeMethods.CallNextHookEx(_hook, code, message, data);
+                return false;
             }
             _pendingCopilotShift = false;
+            _forwardedShift = true;
         }
 
         if (_copilotKeyDown)
@@ -292,14 +330,14 @@ internal sealed class MacKeyboardHook : IDisposable
             // The macro's leading LWin is still tracked as Command/Option until
             // its physical key-up arrives. Real keys pressed while Copilot is
             // held must bypass those layers and travel under synthetic RWin.
-            return NativeMethods.CallNextHookEx(_hook, code, message, data);
+            return false;
         }
 
         UpdatePhysicalModifierState(key, isDown);
         if (isDown && TryTranslateAction(key))
         {
             _suppressedActionKeys.Add(key);
-            return 1;
+            return true;
         }
 
         if (_optionDown && isDown && !_optionForwarded && !IsShiftKey(key))
@@ -308,7 +346,7 @@ internal sealed class MacKeyboardHook : IDisposable
             {
                 _optionShortcutUsed = true;
                 _suppressedActionKeys.Add(key);
-                return 1;
+                return true;
             }
 
             // Only explicitly owned symbol chords bypass Alt. Every other
@@ -321,12 +359,36 @@ internal sealed class MacKeyboardHook : IDisposable
         ushort remappedKey = RemapOwnedKey(key);
         if (remappedKey != key)
         {
-            return Send([isDown ? KeyboardStroke.Down(remappedKey) : KeyboardStroke.Up(remappedKey)])
-                ? 1
-                : NativeMethods.CallNextHookEx(_hook, code, message, data);
+            return Send([isDown ? KeyboardStroke.Down(remappedKey) : KeyboardStroke.Up(remappedKey)]);
         }
 
-        return NativeMethods.CallNextHookEx(_hook, code, message, data);
+        return false;
+    }
+
+    private bool TryScreenshot()
+    {
+        bool winIsCommand = _commandKey == VirtualKeys.LeftWindows && _commandDown && !_optionDown;
+        bool winIsOption = _optionKey == VirtualKeys.LeftWindows && _optionDown && !_commandDown;
+        if ((!winIsCommand && !winIsOption) || !_leftShiftDown || _rightShiftDown ||
+            _leftControlDown || _rightControlDown || _rightAltDown || _rightWindowsDown ||
+            _copilotKeyDown || _copilotRightWindowsDown || _optionForwarded)
+            return false;
+
+        // Leave an already visible Shift held. If still waiting for a possible
+        // Copilot macro, balance Shift inside the batch and swallow its real up.
+        var chord = new List<KeyboardStroke>(8);
+        if (_mappedControlDown) chord.Add(KeyboardStroke.Up(VirtualKeys.LeftControl));
+        chord.Add(KeyboardStroke.Down(VirtualKeys.RightWindows));
+        if (_pendingCopilotShift) chord.Add(KeyboardStroke.Down(VirtualKeys.LeftShift));
+        chord.Add(KeyboardStroke.Down(VirtualKeys.S));
+        chord.Add(KeyboardStroke.Up(VirtualKeys.S));
+        if (_pendingCopilotShift) chord.Add(KeyboardStroke.Up(VirtualKeys.LeftShift));
+        chord.Add(KeyboardStroke.Up(VirtualKeys.RightWindows));
+        if (_mappedControlDown) chord.Add(KeyboardStroke.Down(VirtualKeys.LeftControl));
+
+        if (!Send(chord, HookThread.ScreenshotMarker)) return false;
+        if (winIsOption) _optionShortcutUsed = true;
+        return true;
     }
 
     private bool TryTranslateAction(ushort key)
@@ -408,6 +470,10 @@ internal sealed class MacKeyboardHook : IDisposable
 
     private void UpdatePhysicalModifierState(ushort key, bool isDown)
     {
+        // A physical press takes ownership from any delayed synthetic up.
+        if (key is VirtualKeys.LeftControl or VirtualKeys.RightControl or VirtualKeys.RightWindows
+            or VirtualKeys.LeftShift or VirtualKeys.RightShift)
+            _pendingReleases.Remove(key);
         switch (key)
         {
             case VirtualKeys.RightAlt:
@@ -423,6 +489,7 @@ internal sealed class MacKeyboardHook : IDisposable
                 _rightWindowsDown = isDown;
                 break;
             case VirtualKeys.LeftShift:
+                if (!isDown) _forwardedShift = false;
                 _leftShiftDown = isDown;
                 break;
             case VirtualKeys.RightShift:
@@ -451,38 +518,25 @@ internal sealed class MacKeyboardHook : IDisposable
                 return;
             }
 
-            if (SendRelease(VirtualKeys.LeftControl))
-            {
-                _mappedControlDown = false;
-            }
+            SendRelease(VirtualKeys.LeftControl);
+            _mappedControlDown = false;
         }
     }
 
-    private bool ReleaseForwardedOption()
+    private void ReleaseForwardedOption()
     {
-        if (!_optionForwarded)
+        if (_optionForwarded)
         {
-            return true;
+            SendRelease(VirtualKeys.LeftAlt);
+            _optionForwarded = false;
         }
-
-        if (!SendRelease(VirtualKeys.LeftAlt))
-        {
-            return false;
-        }
-
-        _optionForwarded = false;
-        return true;
     }
 
     private void ReleaseCopilotRightWindows()
     {
-        if (!_copilotRightWindowsDown)
+        if (_copilotRightWindowsDown)
         {
-            return;
-        }
-
-        if (SendRelease(VirtualKeys.RightWindows))
-        {
+            if (!_rightWindowsDown) SendRelease(VirtualKeys.RightWindows);
             _copilotRightWindowsDown = false;
         }
     }
@@ -497,26 +551,25 @@ internal sealed class MacKeyboardHook : IDisposable
         ReleaseCopilotRightWindows();
     }
 
-    private static bool SendRelease(ushort key) =>
-        Send([KeyboardStroke.Up(key)]) || Send([KeyboardStroke.Up(key)]);
-
-    private void ReleaseStaleOwnedModifiers()
+    private void SendRelease(ushort key)
     {
-        var releases = new List<KeyboardStroke>(3);
-        if (!IsPhysicalKeyDown(_commandKey) && !IsPhysicalKeyDown(VirtualKeys.LeftControl))
+        if (WriteInputs([KeyboardStroke.Up(key)], ReplayMarker) == 1)
         {
-            releases.Add(KeyboardStroke.Up(VirtualKeys.LeftControl));
-        }
-        if (!IsPhysicalKeyDown(_optionKey) && !IsPhysicalKeyDown(VirtualKeys.LeftAlt))
-        {
-            releases.Add(KeyboardStroke.Up(VirtualKeys.LeftAlt));
-            if (!IsPhysicalKeyDown(VirtualKeys.RightAlt))
-            {
-                releases.Add(KeyboardStroke.Up(VirtualKeys.RightAlt));
-            }
+            _pendingReleases.Remove(key);
+            return;
         }
 
-        Send(releases);
+        // SendInput can be rejected while crossing desktops. The physical
+        // layer must end immediately even if Windows still owes us a key-up.
+        _pendingReleases.Add(key);
+        if (_hook != 0) _retry.Start();
+    }
+
+    internal void RetryReleases()
+    {
+        foreach (ushort key in _pendingReleases.ToArray())
+            SendRelease(key);
+        if (_pendingReleases.Count == 0) _retry.Stop();
     }
 
     private void RefreshPhysicalModifierState()
@@ -542,11 +595,31 @@ internal sealed class MacKeyboardHook : IDisposable
         _optionShortcutUsed = false;
     }
 
-    private static bool Send(IReadOnlyList<KeyboardStroke> strokes)
+    private bool Send(IReadOnlyList<KeyboardStroke> strokes, nuint? marker = null)
     {
+        int sent = WriteInputs(strokes, marker ?? ReplayMarker);
+        for (int i = 0; i < sent; i++)
+            _pendingReleases.Remove(strokes[i].VirtualKey);
+        if (sent == strokes.Count) return true;
+
+        // A short write can strand the temporary Ctrl or Shift in an edit.
+        // Balance the accepted prefix without replaying the editing action.
+        for (int i = sent - 1; i >= 0; i--)
+        {
+            ushort key = strokes[i].VirtualKey;
+            if (strokes[i].IsKeyUp || (key == HeldShiftKey() && !_pendingCopilotShift)) continue;
+            if (!strokes.Take(sent).Skip(i + 1).Any(k => k.VirtualKey == key && k.IsKeyUp))
+                SendRelease(key);
+        }
+        return sent > 0;
+    }
+
+    private int WriteInputs(IReadOnlyList<KeyboardStroke> strokes, nuint marker)
+    {
+        if (_write is not null) return _write(strokes);
         if (strokes.Count == 0)
         {
-            return true;
+            return 0;
         }
 
         var inputs = new NativeMethods.INPUT[strokes.Count];
@@ -560,10 +633,11 @@ internal sealed class MacKeyboardHook : IDisposable
             }
 
             inputs[index] = KeyInput(stroke.VirtualKey, scanCode: 0, flags);
+            inputs[index].Data.Keyboard.ExtraInfo = marker;
         }
 
         uint sent = NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>());
-        return sent == inputs.Length;
+        return (int)sent;
     }
 
     private static bool SendText(string text)
@@ -635,5 +709,6 @@ internal sealed class MacKeyboardHook : IDisposable
 
         _disposed = true;
         Stop();
+        _retry.Dispose();
     }
 }
